@@ -2,7 +2,7 @@
 name = "playlist-transfer"
 version = "0.1.0"
 edition = "2024"
-description = "Move playlists between Spotify and Apple Music"
+description = "Copy playlists from Apple Music to Spotify"
 publish = false
 
 [dependencies]

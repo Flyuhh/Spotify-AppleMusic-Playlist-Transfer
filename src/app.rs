@@ -1,13 +1,15 @@
 //! The interface: setup guide, then source, destination, review and result.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
@@ -15,13 +17,22 @@ use gpui_kit::*;
 
 use crate::backend::{Backend, ExportError, ListenBrainz, create_checked};
 use crate::demo::Demo;
-use crate::model::{Account, Playlist, Service, Songs, Track};
+use crate::look::{self, IconName};
+use crate::model::{About, Account, Found, Playlist, Service, Songs, Track};
+use crate::picture;
 use crate::plan::{self, Plan};
 use crate::token;
 
 const SIGN_UP: &str = "https://listenbrainz.org/login/";
 const SETTINGS: &str = "https://listenbrainz.org/settings/";
 const CONNECTIONS: &str = "https://listenbrainz.org/settings/music-services/details/";
+
+/// The space around each screen, and between playlists in the grid.
+const EDGE: f32 = 28.;
+const GAP: f32 = 16.;
+const MAX_WIDTH: f32 = 1100.;
+/// Room for the name and song count under a playlist's picture.
+const CAPTION: f32 = 42.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
@@ -44,7 +55,6 @@ pub struct App {
     error: Option<String>,
     /// The error came from ListenBrainz, so the connections are worth checking.
     service_error: bool,
-    from: Service,
     playlists: Vec<Playlist>,
     source: Option<Playlist>,
     targets: Vec<Playlist>,
@@ -60,6 +70,12 @@ pub struct App {
     /// The unmatched song whose link is being typed.
     linking: Option<usize>,
     link_error: Option<String>,
+    /// The source playlist's description and picture.
+    about: About,
+    picture_saved: Option<String>,
+    /// Downloaded pictures by address. `None` means one is on its way.
+    pictures: HashMap<String, Option<Arc<Image>>>,
+    logo: Arc<Image>,
     name_input: Entity<InputState>,
 }
 
@@ -69,6 +85,8 @@ struct Outcome {
     steps: Vec<String>,
     link: Option<(String, String)>,
     warning: Option<String>,
+    /// Links that were copied to paste into Spotify.
+    copied: Option<String>,
 }
 
 impl App {
@@ -82,12 +100,15 @@ impl App {
             generation: 0,
             error: None,
             service_error: false,
-            from: Service::Spotify,
             playlists: vec![],
             source: None,
             targets: vec![],
             target: None,
             plan: Plan::default(),
+            about: About::default(),
+            picture_saved: None,
+            pictures: HashMap::new(),
+            logo: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/icon.png").to_vec())),
             unchecked: false,
             result: Outcome::default(),
             token_input: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste your user token")),
@@ -200,12 +221,83 @@ impl App {
     fn load_playlists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.playlists.clear();
         self.source = None;
-        let from = self.from;
-        let label = format!("Loading your {} playlists…", from.name());
-        self.run(label, window, cx, move |b| b.playlists(from), |this, list, _, _| match list {
-            Ok(list) => this.playlists = list,
+        self.run("Loading your Apple Music playlists…", window, cx, |b| b.playlists(Service::AppleMusic), |this, list, _, cx| match list {
+            Ok(list) => {
+                this.load_pictures(covers(&list), cx);
+                this.playlists = list;
+                this.load_details(cx);
+            }
             Err(e) => this.fail(e),
         });
+    }
+
+    /// Downloads pictures a few at a time. The screen fills in as they arrive.
+    fn load_pictures(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        let mut queue = VecDeque::new();
+        for url in urls {
+            if !self.pictures.contains_key(&url) {
+                self.pictures.insert(url.clone(), None);
+                queue.push_back(url);
+            }
+        }
+        let workers = queue.len().min(4);
+        let queue = Arc::new(Mutex::new(queue));
+        for _ in 0..workers {
+            let (queue, backend) = (queue.clone(), self.backend.clone());
+            cx.spawn(async move |this, cx| {
+                while let Some(url) = next(&queue) {
+                    let (backend, address) = (backend.clone(), url.clone());
+                    let bytes = cx.background_spawn(async move { backend.picture(&address) }).await;
+                    let image = bytes.ok().and_then(look::picture);
+                    let updated = this.update(cx, |this, cx| {
+                        if image.is_some() {
+                            this.pictures.insert(url, image);
+                            cx.notify();
+                        } else {
+                            // Forgetting it means the next screen tries again.
+                            this.pictures.remove(&url);
+                        }
+                    });
+                    if updated.is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Finds the song counts, and any missing pictures, of published playlists.
+    fn load_details(&mut self, cx: &mut Context<Self>) {
+        let waiting: VecDeque<Playlist> = self.playlists.iter().filter(|p| p.link.is_some() && p.song_count.is_none()).cloned().collect();
+        let workers = waiting.len().min(3);
+        let queue = Arc::new(Mutex::new(waiting));
+        for _ in 0..workers {
+            let (queue, backend) = (queue.clone(), self.backend.clone());
+            cx.spawn(async move |this, cx| {
+                while let Some(playlist) = next(&queue) {
+                    // The list may have been loaded again since, or closed.
+                    let wanted = this.read_with(cx, |this, _| this.playlists.iter().any(|p| p.id == playlist.id && p.song_count.is_none()));
+                    if !wanted.unwrap_or(false) {
+                        return;
+                    }
+                    let (backend, asked) = (backend.clone(), playlist.clone());
+                    let Ok((count, about)) = cx.background_spawn(async move { backend.details(&asked) }).await else { continue };
+                    let updated = this.update(cx, |this, cx| {
+                        for p in this.playlists.iter_mut().chain(&mut this.source).filter(|p| p.id == playlist.id) {
+                            p.song_count = p.song_count.or(count);
+                            p.about.picture = p.about.picture.take().or(about.picture.clone());
+                        }
+                        this.load_pictures(covers(&this.playlists), cx);
+                        cx.notify();
+                    });
+                    if updated.is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
     }
 
     fn choose_source(&mut self, playlist: Playlist, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,18 +306,19 @@ impl App {
         self.target = None;
         self.targets.clear();
         self.screen = Screen::Destination;
-        let to = self.from.other();
-        let label = format!("Loading your {} playlists…", to.name());
-        self.run(label, window, cx, move |b| b.playlists(to), |this, list, _, _| match list {
-            Ok(list) => this.targets = list.into_iter().filter(|p| p.editable).collect(),
+        self.run("Loading your Spotify playlists…", window, cx, |b| b.playlists(Service::Spotify), |this, list, _, cx| match list {
+            Ok(list) => {
+                this.targets = list.into_iter().filter(|p| p.editable).collect();
+                this.load_pictures(covers(&this.targets), cx);
+            }
             Err(e) => this.fail(e),
         });
     }
 
     fn use_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.link_input.read(cx).value();
-        let link = if self.from == Service::AppleMusic { plan::public_link(&text) } else { None };
-        let id = plan::playlist_id(self.from, &text);
+        let link = plan::public_link(&text);
+        let id = plan::playlist_id(&text);
         match id.or(link.is_some().then(String::new)) {
             Some(id) => {
                 self.link_input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -236,14 +329,12 @@ impl App {
                     name: "Transferred playlist".into(),
                     song_count: None,
                     editable: false,
+                    ..Playlist::default()
                 });
                 self.choose_source(playlist, window, cx);
             }
             None => {
-                self.error = Some(match self.from {
-                    Service::Spotify => "That isn't a Spotify playlist link. It should look like open.spotify.com/playlist/…".into(),
-                    Service::AppleMusic => "That isn't an Apple Music playlist link. In Apple Music, open the playlist's menu and choose Share, then Copy Link.".into(),
-                });
+                self.error = Some("That isn't an Apple Music playlist link. In Apple Music, open the playlist's menu and choose Share, then Copy Link.".into());
                 cx.notify();
             }
         }
@@ -256,22 +347,27 @@ impl App {
             cx.notify();
             return;
         }
-        let (from, to, target) = (self.from, self.from.other(), self.target.clone());
+        let target = self.target.clone();
         let label = "Reading and matching the songs. A large playlist can take a few minutes…";
-        let work = move |b: Arc<dyn Backend>| -> Result<(Plan, bool)> {
-            let songs = b.tracks(from, &source)?;
+        let work = move |b: Arc<dyn Backend>| -> Result<(Plan, About, bool)> {
+            let songs = b.tracks(Service::AppleMusic, &source)?;
             let existing: Result<Songs> = match &target {
-                Some(t) if t.song_count != Some(0) => b.tracks(to, t),
-                _ => Ok(Songs { tracks: vec![], total: None }),
+                Some(t) if t.song_count != Some(0) => b.tracks(Service::Spotify, t),
+                _ => Ok(Songs::default()),
             };
             let unchecked = existing.is_err();
             let existing = existing.map(|s| s.tracks).unwrap_or_default();
-            let found = b.match_ids(to, &songs.tracks)?;
-            Ok((plan::build(songs.tracks, found, songs.total, &existing), unchecked))
+            let found = b.match_ids(&songs.tracks)?;
+            Ok((plan::build(songs.tracks, found, songs.total, &existing), songs.about, unchecked))
         };
-        self.run(label, window, cx, work, |this, result, _, _| match result {
-            Ok((plan, unchecked)) => {
+        self.run(label, window, cx, work, |this, result, _, cx| match result {
+            Ok((plan, about, unchecked)) => {
+                let songs = plan.ready.iter().map(|(track, _)| track).chain(&plan.missing);
+                let pictures = songs.filter_map(|t| t.picture.clone()).chain(about.picture.as_deref().map(picture::thumbnail));
+                this.load_pictures(pictures.collect(), cx);
                 this.plan = plan;
+                this.about = about;
+                this.picture_saved = None;
                 this.linking = None;
                 this.unchecked = unchecked;
                 this.screen = Screen::Review;
@@ -294,18 +390,13 @@ impl App {
 
     fn save_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.linking.filter(|_| self.screen == Screen::Review && self.busy.is_none()) else { return };
-        let to = self.from.other();
-        match plan::song_id(to, &self.song_input.read(cx).value()) {
+        match plan::song_id(&self.song_input.read(cx).value()) {
             Some(id) => {
                 self.plan.link(index, id);
                 self.start_link(None, window, cx);
             }
             None => {
-                self.link_error = Some(format!(
-                    "That isn't a link to a song on {}. Open the song's menu, choose Share, then {}.",
-                    to.name(),
-                    if to == Service::Spotify { "Copy Song Link" } else { "Copy Link" }
-                ));
+                self.link_error = Some("That isn't a link to a song on Spotify. Open the song's menu, choose Share, then Copy Song Link.".into());
                 cx.notify();
             }
         }
@@ -315,93 +406,164 @@ impl App {
         self.name_input.read(cx).value().trim().to_string()
     }
 
+    /// Copies the songs for an existing Spotify playlist.
+    fn copy_to(&mut self, target: &Playlist, cx: &mut Context<Self>) {
+        let links = plan::spotify_links(&self.plan.ready);
+        cx.write_to_clipboard(ClipboardItem::new_string(links.clone()));
+        self.result = Outcome {
+            title: format!("{} copied. Now paste into Spotify.", songs(self.plan.ready.len())),
+            steps: vec![
+                format!("Open \"{}\" in the Spotify desktop app. Pasting doesn't work in a browser or on a phone.", target.name),
+                paste_step(),
+            ],
+            link: Some(("Open in Spotify".into(), format!("spotify:playlist:{}", target.id))),
+            warning: None,
+            copied: Some(links),
+        };
+        self.go(Screen::Done, cx);
+    }
+
+    /// Makes the playlist in Spotify and copies the songs to paste into it.
+    fn copy_in_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(starter) = self.plan.starter() else { return };
+        let (name, description) = (self.new_name(cx), self.about.description.clone());
+        let all = plan::spotify_links(&self.plan.ready);
+        let (sent_name, song) = (name.clone(), starter.song.clone());
+        self.run(
+            format!("Creating \"{name}\" in Spotify…"),
+            window,
+            cx,
+            move |b| create_checked(b.as_ref(), &sent_name, &description, &[song]),
+            move |this, result, _, cx| {
+                let open = format!("Open \"{name}\" in the Spotify desktop app. Pasting doesn't work in a browser or on a phone.");
+                let (title, mut steps, link, warning, links) = match result {
+                    Ok(url) => (
+                        if starter.remove_song {
+                            format!("\"{name}\" is ready. Empty it, then paste in all {}.", songs(starter.paste.len()))
+                        } else {
+                            format!("\"{name}\" is ready. Paste in the other {}.", songs(starter.paste.len()))
+                        },
+                        if starter.remove_song {
+                            let empty = format!(
+                                "Remove the one song in it, \"{}\": click it and press Delete. ListenBrainz needs a song to make a playlist, and it can't add your first one.",
+                                starter.song.title
+                            );
+                            vec![open, empty, paste_step()]
+                        } else {
+                            vec![open, paste_step()]
+                        },
+                        Some(("Open in Spotify".to_string(), url)),
+                        None,
+                        plan::spotify_links(&starter.paste),
+                    ),
+                    Err(ExportError::Uncertain(message)) => (
+                        "The playlist may not have been created.".to_string(),
+                        vec![format!("Look for \"{name}\" in the Spotify desktop app. If it isn't there, make it yourself."), paste_step()],
+                        None,
+                        Some(message),
+                        all,
+                    ),
+                    Err(ExportError::Rejected(message)) => {
+                        this.error = Some(format!("Nothing was created. {message}"));
+                        this.service_error = true;
+                        return;
+                    }
+                };
+                if warning.is_some() {
+                    steps.insert(1, format!("If \"{}\" is already in it, remove that song first.", starter.song.title));
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(links.clone()));
+                this.result = Outcome { title, steps, link, warning, copied: Some(links) };
+                this.screen = Screen::Done;
+            },
+        );
+    }
+
+    fn save_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.about.picture.clone() else { return };
+        let name = self.new_name(cx);
+        self.run(
+            "Saving the picture…",
+            window,
+            cx,
+            move |b| picture::save(&picture::folder()?, &name, &b.picture(&url)?),
+            |this, result, _, cx| match result {
+                Ok(path) => {
+                    this.picture_saved = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    cx.reveal_path(&path);
+                }
+                Err(e) => this.error = Some(format!("{e:#}")),
+            },
+        );
+    }
+
     fn transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let to = self.from.other();
-        let target = self.target.clone();
-        // ListenBrainz cannot add to an existing playlist. Spotify accepts pasted
-        // links; Apple Music needs a helper playlist to copy the songs from.
-        if let (Service::Spotify, Some(target)) = (to, &target) {
-            cx.write_to_clipboard(ClipboardItem::new_string(plan::spotify_links(&self.plan.ready)));
-            self.result = Outcome {
-                title: format!("{} copied. One step left.", songs(self.plan.ready.len())),
-                steps: vec![
-                    format!("Open \"{}\" in the Spotify desktop app. This doesn't work on phones or in a browser.", target.name),
-                    "Click an empty area of the playlist, not the search box.".into(),
-                    format!("Press {}+V to add the songs.", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }),
-                ],
-                link: Some(("Open in Spotify".into(), format!("spotify:playlist:{}", target.id))),
-                warning: None,
-            };
-            self.go(Screen::Done, cx);
+        // ListenBrainz can't add to an existing playlist, but Spotify accepts pasted links.
+        if let Some(target) = self.target.clone() {
+            self.copy_to(&target, cx);
             return;
         }
-        let name = match &target {
-            Some(t) => format!("{} (new songs)", t.name),
-            None => self.new_name(cx),
-        };
+        let (name, description) = (self.new_name(cx), self.about.description.clone());
         let tracks: Vec<Track> = self.plan.automatic();
         let count = tracks.len();
         let sent_name = name.clone();
         self.run(
-            format!("Creating \"{name}\" in {}…", to.name()),
+            format!("Creating \"{name}\" in Spotify…"),
             window,
             cx,
-            move |b| create_checked(b.as_ref(), to, &sent_name, &tracks),
+            move |b| create_checked(b.as_ref(), &sent_name, &description, &tracks),
             move |this, result, _, _| {
-                let steps = match &target {
-                    Some(t) => vec![
-                        format!("Open \"{name}\" in Apple Music on your computer. It holds only the songs \"{}\" doesn't have.", t.name),
-                        "Click a song, then select them all with Ctrl+A, or Cmd+A on a Mac.".into(),
-                        format!("Right-click, choose Add to Playlist, then \"{}\".", t.name),
-                        format!("Delete \"{name}\" once you've checked that the songs are there."),
-                    ],
-                    None => vec![],
-                };
                 let rest = this.plan.manual().len();
-                let steps = if to == Service::Spotify && rest > 0 {
+                let steps = if rest > 0 {
                     vec![
-                        format!("Click \"Copy {}\" below.", songs(rest)),
-                        format!("Open \"{name}\" in the Spotify desktop app. This doesn't work on phones or in a browser."),
-                        format!("Click an empty area of the playlist and press {}+V.", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }),
+                        format!("With the Spotify desktop app: click \"Copy {}\" below, open \"{name}\" and press {}. They go at the end.", songs(rest), paste_keys()),
+                        "Without it: open each song listed below and add it to the playlist.".into(),
                     ]
                 } else {
-                    steps
+                    vec![]
                 };
-                match result {
+                let (title, link, warning) = match result {
                     Ok(url) => {
-                        this.result = Outcome {
-                            title: match &target {
-                                Some(_) => format!("{} ready to add.", songs(count)),
-                                None if to == Service::Spotify && rest > 0 => format!("{} sent. Add the other {rest} now.", songs(count)),
-                                None => format!("{} sent to \"{name}\".", songs(count)),
-                            },
-                            steps,
-                            link: Some((format!("Open in {}", to.name()), url)),
-                            warning: None,
+                        let title = if rest > 0 {
+                            format!("{} sent. Add the other {rest} now.", songs(count))
+                        } else {
+                            format!("{} sent to \"{name}\".", songs(count))
                         };
-                        this.screen = Screen::Done;
+                        (title, Some(("Open in Spotify".to_string(), url)), None)
                     }
-                    Err(ExportError::Uncertain(message)) => {
-                        this.result = Outcome {
-                            title: "The transfer may be incomplete.".into(),
-                            steps,
-                            link: None,
-                            warning: Some(message),
-                        };
-                        this.screen = Screen::Done;
-                    }
+                    Err(ExportError::Uncertain(message)) => ("The transfer may be incomplete.".to_string(), None, Some(message)),
                     Err(ExportError::Rejected(message)) => {
                         this.error = Some(format!("Nothing was created. {message}"));
                         this.service_error = true;
+                        return;
                     }
-                }
+                };
+                this.result = Outcome { title, steps, link, warning, copied: None };
+                this.screen = Screen::Done;
             },
         );
     }
 }
 
+/// The small versions of the playlists' pictures.
+fn covers(playlists: &[Playlist]) -> Vec<String> {
+    playlists.iter().filter_map(|p| p.about.picture.as_deref()).map(picture::thumbnail).collect()
+}
+
+fn next<T>(queue: &Mutex<VecDeque<T>>) -> Option<T> {
+    queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+}
+
 fn songs(n: usize) -> String {
     if n == 1 { "1 song".into() } else { format!("{n} songs") }
+}
+
+fn paste_step() -> String {
+    format!("Click an empty area of the playlist, not the search box, and press {}.", paste_keys())
+}
+
+fn paste_keys() -> &'static str {
+    if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" }
 }
 
 fn row() -> Div {
@@ -413,12 +575,12 @@ fn column() -> Div {
 }
 
 fn link_button(id: &'static str, label: &'static str, url: &'static str) -> Button {
-    Button::new(id).label(label).outline().small().on_click(move |_, _, cx| cx.open_url(url))
+    Button::new(id).label(label).icon(IconName::ExternalLink).outline().small().on_click(move |_, _, cx| cx.open_url(url))
 }
 
 impl App {
     fn card(&self, cx: &Context<Self>) -> Div {
-        column().gap_3().p_4().rounded_lg().border_1().border_color(cx.theme().border)
+        column().gap_3().p_5().rounded(cx.theme().radius_lg).border_1().border_color(cx.theme().border).bg(cx.theme().group_box)
     }
 
     fn quiet(&self, text: impl Into<SharedString>, cx: &Context<Self>) -> Div {
@@ -427,9 +589,29 @@ impl App {
 
     fn heading(&self, title: impl Into<SharedString>, detail: impl Into<SharedString>, cx: &Context<Self>) -> Div {
         column()
+            .flex_1()
+            .min_w_0()
             .gap_1()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(title.into()))
+            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(title.into()))
             .child(self.quiet(detail, cx))
+    }
+
+    /// A playlist's or song's picture, or a stand-in until it arrives.
+    fn cover(&self, name: &str, url: Option<&str>, size: f32, cx: &Context<Self>) -> Div {
+        let image = url.and_then(|url| self.pictures.get(url).cloned().flatten());
+        look::cover(name, image, px(size), cx)
+    }
+
+    /// A heading with the chosen playlist's picture beside it.
+    fn hero(&self, title: impl Into<SharedString>, detail: impl Into<SharedString>, cx: &Context<Self>) -> Div {
+        let source = self.source.clone().unwrap_or_default();
+        let picture = source.about.picture.or(self.about.picture.clone().filter(|_| self.screen != Screen::Destination));
+        div()
+            .flex()
+            .items_center()
+            .gap_5()
+            .child(self.cover(&source.name, picture.as_deref().map(picture::thumbnail).as_deref(), 104., cx))
+            .child(self.heading(title, detail, cx))
     }
 
     fn step(&self, n: usize, title: &'static str, text: &'static str, cx: &Context<Self>) -> Div {
@@ -494,17 +676,17 @@ impl App {
         });
         column()
             .gap_4()
-            .child(self.heading(
+            .child(row().gap_5().child(img(self.logo.clone()).flex_none().size(px(72.))).child(self.heading(
                 "Set up Playlist Transfer",
                 "This takes about five minutes, and you only do it once. It's free, and you don't need Spotify Premium.",
                 cx,
-            ))
+            )))
             .children(status)
             .child(
                 self.step(
                     1,
                     "Create a free ListenBrainz account",
-                    "ListenBrainz is a non-profit music service. It connects to Spotify and Apple Music so this app can move playlists between them.",
+                    "ListenBrainz is a non-profit music service. It connects to Spotify and Apple Music so this app can copy your playlists across.",
                     cx,
                 )
                 .child(row().pl_9().child(link_button("open-signup", "Open ListenBrainz", SIGN_UP))),
@@ -552,37 +734,32 @@ impl App {
             )
     }
 
-    fn source_screen(&self, cx: &mut Context<Self>) -> Div {
+    fn source_screen(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let busy = self.busy.is_some();
-        let mut tabs = row();
-        for service in Service::ALL {
-            let button = Button::new(service.slug()).label(service.name()).disabled(busy);
-            let button = if service == self.from { button.primary() } else { button.outline() };
-            tabs = tabs.child(button.on_click(cx.listener(move |this, _, window, cx| {
-                this.from = service;
-                this.load_playlists(window, cx);
-            })));
-        }
-        let mut list = column().gap_2();
+        let width = (f32::from(window.viewport_size().width) - 2. * EDGE).min(MAX_WIDTH);
+        let columns = ((width + GAP) / (190. + GAP)).floor().max(2.);
+        let tile = ((width - GAP * (columns - 1.)) / columns).floor();
+        let mut list = div().flex().flex_wrap().gap(px(GAP));
         for (i, playlist) in self.playlists.iter().enumerate() {
             let chosen = playlist.clone();
-            list = list.child(self.playlist_row(("source", i), playlist, cx).on_click(
+            list = list.child(self.playlist_tile(("source", i), playlist, tile, cx).on_click(
                 cx.listener(move |this, _, window, cx| {
                     this.choose_source(chosen.clone(), window, cx);
                 }),
             ));
         }
         if self.playlists.is_empty() && !busy && self.error.is_none() {
-            list = list.child(self.quiet(format!("No playlists found on {}.", self.from.name()), cx));
+            list = list.child(self.quiet("No playlists found on Apple Music.", cx));
         }
-        let hint = match self.from {
-            Service::Spotify => "Playlists made by Spotify or other people may not work.",
-            Service::AppleMusic => "To get every song, publish the playlist first by turning on \"Publish on profile and in search\" in Apple Music. If it isn't listed here, paste its share link.",
-        };
+        if self.playlists.is_empty() && busy {
+            for _ in 0..columns as usize {
+                list = list.child(Skeleton::new().w(px(tile)).h(px(tile + CAPTION)).rounded(cx.theme().radius_lg));
+            }
+        }
+        let hint = "To get every song, publish the playlist first by turning on \"Publish on profile and in search\" in Apple Music. If it isn't listed here, paste its share link.";
         column()
             .gap_4()
-            .child(self.heading("Where is the playlist now?", "Choose a service, then the playlist to transfer. The original is never changed.", cx))
-            .child(tabs)
+            .child(self.heading("Which playlist do you want in Spotify?", "Choose one of your Apple Music playlists. The original is never changed.", cx))
             .child(list)
             .child(self.quiet(hint, cx))
             .child(
@@ -592,24 +769,46 @@ impl App {
             )
     }
 
-    fn playlist_row(&self, id: impl Into<ElementId>, playlist: &Playlist, cx: &Context<Self>) -> Button {
+    fn playlist_tile(&self, id: impl Into<ElementId>, playlist: &Playlist, width: f32, cx: &Context<Self>) -> Button {
+        const PADDING: f32 = 10.;
         let count = playlist.song_count.map(songs);
         let label = [Some(playlist.name.clone()), count.clone()].into_iter().flatten().collect::<Vec<_>>().join(", ");
-        Button::new(id).outline().w_full().h(px(52.)).px_4().accessibility_label(label).disabled(self.busy.is_some()).child(
-            row()
-                .w_full()
-                .justify_between()
-                .child(div().flex_1().min_w_0().truncate().child(playlist.name.clone()))
-                .children(count.map(|text| self.quiet(text, cx))),
-        )
+        let note = match (count, &playlist.link) {
+            (Some(count), _) => count,
+            (None, Some(_)) => "Published".into(),
+            (None, None) => "Not published".into(),
+        };
+        let picture = playlist.about.picture.as_deref().map(picture::thumbnail);
+        Button::new(id)
+            .outline()
+            .rounded(ButtonRounded::Size(cx.theme().radius_lg))
+            .w(px(width))
+            .h(px(width + CAPTION))
+            .p(px(PADDING))
+            .bg(cx.theme().group_box)
+            .accessibility_label(label)
+            .disabled(self.busy.is_some())
+            .child(
+                column()
+                    .size_full()
+                    .gap_2()
+                    // The button's border takes up a pixel on each side.
+                    .child(self.cover(&playlist.name, picture.as_deref(), width - 2. * PADDING - 2., cx))
+                    .child(
+                        column()
+                            .w_full()
+                            .min_w_0()
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(playlist.name.clone()))
+                            .child(self.quiet(note, cx)),
+                    ),
+            )
     }
 
     fn destination_screen(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.busy.is_some();
-        let to = self.from.other();
         let name = self.source.as_ref().map(|p| p.name.clone()).unwrap_or_default();
         let new = self.target.is_none();
-        let mut list = column().gap_2().pl_6();
+        let mut list = column().gap_2();
         for (i, playlist) in self.targets.iter().enumerate() {
             let label = match playlist.song_count {
                 Some(n) => format!("{} ({})", playlist.name, songs(n)),
@@ -617,17 +816,19 @@ impl App {
             };
             let selected = self.target.as_ref().is_some_and(|t| t.id == playlist.id);
             let chosen = playlist.clone();
-            list = list.child(Radio::new(("target", i)).label(label).checked(selected).disabled(busy).on_change(cx.listener(
+            let picture = playlist.about.picture.as_deref().map(picture::thumbnail);
+            let radio = Radio::new(("target", i)).label(label).checked(selected).disabled(busy).on_change(cx.listener(
                 move |this, _, _, cx| {
                     this.target = Some(chosen.clone());
                     cx.notify();
                 },
-            )));
+            ));
+            list = list.child(row().child(self.cover(&playlist.name, picture.as_deref(), 40., cx)).child(div().flex_1().min_w_0().child(radio)));
         }
         column()
             .gap_4()
-            .child(self.heading(
-                format!("Where should \"{name}\" go in {}?", to.name()),
+            .child(self.hero(
+                format!("Where should \"{name}\" go in Spotify?"),
                 "Nothing is changed until you confirm on the next screen.",
                 cx,
             ))
@@ -643,18 +844,15 @@ impl App {
                 self.card(cx)
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Or add to an existing playlist"))
                     .child(self.quiet(
-                        match to {
-                            Service::Spotify => "The app copies the songs for you to paste into the playlist in the Spotify desktop app.",
-                            Service::AppleMusic => "The app makes a small helper playlist, and you move its songs across in Apple Music.",
-                        },
+                        "The app copies the songs for you to paste into the playlist in the Spotify desktop app.",
                         cx,
                     ))
                     .child(list),
             )
             .child(
                 row()
-                    .child(Button::new("back").outline().label("Back").on_click(cx.listener(|this, _, _, cx| this.go(Screen::Source, cx))))
-                    .child(Button::new("review").primary().label("Find the songs").disabled(busy).on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))),
+                    .child(Button::new("back").outline().icon(IconName::ArrowLeft).label("Back").on_click(cx.listener(|this, _, _, cx| this.go(Screen::Source, cx))))
+                    .child(Button::new("review").primary().icon(IconName::Search).label("Find the songs").disabled(busy).on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))),
             )
     }
 
@@ -662,30 +860,29 @@ impl App {
         if self.plan.missing.is_empty() {
             return None;
         }
-        let to = self.from.other();
         let linkable = self.screen == Screen::Review;
         let busy = self.busy.is_some();
         let mut card = self.card(cx).child(
             row()
                 .justify_between()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} not matched", songs(self.plan.missing.len()))))
-                .child(Button::new("copy-missing").outline().small().label("Copy list").on_click(cx.listener(|this, _, _, cx| {
+                .child(Button::new("copy-missing").outline().small().icon(IconName::ClipboardCopy).label("Copy list").on_click(cx.listener(|this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(this.plan.missing_text()));
                 }))),
         );
         card = card.child(self.quiet(if linkable {
-            format!("Search for each one in {}, then paste its link here to include it.", to.name())
+            "Search for each one in Spotify, then paste its link here to include it."
         } else {
-            format!("These weren't transferred. Search for each one in {} and add it yourself.", to.name())
+            "These weren't transferred. Search for each one in Spotify and add it yourself."
         }, cx));
         for (i, track) in self.plan.missing.iter().enumerate() {
-            let url = plan::search_url(to, track);
+            let url = plan::search_url(track);
             card = card.child(
                 row()
                     .child(self.song(track, cx))
                     .child(Button::new(("search", i)).ghost().small().label("Search").on_click(move |_, _, cx| cx.open_url(&url)))
                     .when(linkable && self.linking != Some(i), |r| {
-                        r.child(Button::new(("link", i)).outline().small().label("Link song").disabled(busy).on_click(cx.listener(
+                        r.child(Button::new(("link", i)).outline().small().icon(IconName::Link).label("Link song").disabled(busy).on_click(cx.listener(
                             move |this, _, window, cx| this.start_link(Some(i), window, cx),
                         )))
                     }),
@@ -704,20 +901,21 @@ impl App {
         Some(card)
     }
 
-    /// Apple Music songs the user has to add, each with a link.
+    /// Songs the user has to add, each with a link and its place in the playlist.
     fn manual_list(&self, cx: &mut Context<Self>) -> Option<Div> {
         let manual = self.plan.manual();
-        if self.from.other() != Service::AppleMusic || manual.is_empty() {
+        if self.result.copied.is_some() || manual.is_empty() {
             return None;
         }
         let mut card = self
             .card(cx)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} to add yourself", songs(manual.len()))))
-            .child(self.quiet("These are on Apple Music, but ListenBrainz can't add them. Open each one and add it to the playlist.", cx));
+            .child(self.quiet("These are on Spotify, but ListenBrainz can't add them. The number is each song's place in the original playlist.", cx));
         for (i, (track, found)) in manual.iter().enumerate() {
-            let url = plan::song_url(Service::AppleMusic, &found.id);
+            let url = plan::song_url(&found.id);
             card = card.child(
                 row()
+                    .child(self.quiet(track.position.to_string(), cx).w_8().flex_none())
                     .child(self.song(track, cx))
                     .child(Button::new(("open-song", i)).ghost().small().label("Open").on_click(move |_, _, cx| cx.open_url(&url))),
             );
@@ -725,18 +923,48 @@ impl App {
         Some(card)
     }
 
+    /// ListenBrainz isn't allowed to upload pictures, so the user adds it.
+    fn picture_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.target.is_some() || self.about.picture.is_none() {
+            return None;
+        }
+        let place = "in Spotify, click the new playlist's cover and choose the saved file.";
+        let note = match &self.picture_saved {
+            Some(file) => format!("Saved as \"{file}\". Now {place}"),
+            None => format!("ListenBrainz can't upload pictures. Save it here, then {place}"),
+        };
+        Some(
+            self.card(cx).child(
+                row()
+                    .justify_between()
+                    .child(column().flex_1().min_w_0().gap_1().child(div().font_weight(FontWeight::SEMIBOLD).child("Add the picture")).child(self.quiet(note, cx)))
+                    .child(
+                        Button::new("save-picture")
+                            .icon(IconName::ImageDown)
+                            .outline()
+                            .small()
+                            .label("Save picture")
+                            .disabled(self.busy.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| this.save_picture(window, cx))),
+                    ),
+            ),
+        )
+    }
+
     fn song(&self, track: &Track, cx: &Context<Self>) -> Div {
-        column()
-            .flex_1()
-            .min_w_0()
-            .child(div().truncate().child(track.title.clone()))
-            .child(self.quiet(track.artist.clone(), cx).truncate())
+        row().flex_1().min_w_0().child(self.cover(&track.artist, track.picture.as_deref(), 42., cx)).child(
+            column()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(track.title.clone()))
+                .child(self.quiet(track.artist.clone(), cx).truncate()),
+        )
     }
 
     fn unread_note(&self) -> Option<AnyElement> {
         match self.plan.unread {
             // Public pages seem to stop at 300 songs.
-            Some(0) if self.from == Service::AppleMusic && self.plan.total() >= 300 => Some(
+            Some(0) if self.plan.total() >= 300 => Some(
                 Alert::warning("unread", "Apple Music's page may only list the first 300 songs. If your playlist has more, split it into smaller ones first.").into_any_element(),
             ),
             Some(0) => None,
@@ -762,25 +990,72 @@ impl App {
 
     fn review_screen(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.busy.is_some();
-        let to = self.from.other();
         let count = self.plan.ready.len();
         let automatic = self.plan.automatic().len();
-        let pasting = to == Service::Spotify && self.target.is_some();
+        let pasting = self.target.is_some();
         let usable = if pasting { count } else { automatic };
-        let action = match (to, &self.target) {
-            (Service::Spotify, Some(_)) => format!("Copy {}", songs(count)),
-            (_, Some(_)) => "Create the helper playlist".to_string(),
-            (_, None) => format!("Transfer {}", songs(automatic)),
-        };
+        let action = if pasting { format!("Copy {}", songs(count)) } else { format!("Transfer {}", songs(automatic)) };
         let place = match &self.target {
             Some(t) => format!("\"{}\"", t.name),
             None => format!("a new private playlist called \"{}\"", self.new_name(cx)),
         };
-        let mut ready = self
-            .card(cx)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} ready", songs(count))));
-        for (i, (track, found)) in self.plan.ready.iter().enumerate() {
-            ready = ready.child(row().child(self.song(track, cx)).when(found.by_user, |r| {
+        // When some songs need adding by hand, they get their own list, so the
+        // headings agree with the number on the button.
+        let split = !pasting && automatic < count;
+        // Only pasting the whole list keeps the order when some songs can't be exported.
+        let in_order = split && automatic > 0;
+        let skipped = self.plan.already_there.len();
+        column()
+            .gap_4()
+            .child(self.hero("Check before transferring", format!("Going to {place} in Spotify."), cx))
+            .children(self.unread_note())
+            .when(self.unchecked, |s| {
+                s.child(Alert::warning("unchecked", "The app couldn't read the playlist you're adding to, so some of these songs may already be in it."))
+            })
+            .when(skipped > 0, |s| s.child(self.quiet(format!("{} already in the playlist will be skipped.", songs(skipped)), cx)))
+            .child(
+                row()
+                    .child(Button::new("back").outline().icon(IconName::ArrowLeft).label("Back").disabled(busy).on_click(cx.listener(|this, _, _, cx| this.go(Screen::Destination, cx))))
+                    .when(in_order, |r| {
+                        r.child(
+                            Button::new("copy-in-order")
+                                .primary()
+                                .icon(IconName::ListOrdered)
+                                .label(format!("Copy all {count} in order"))
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| this.copy_in_order(window, cx))),
+                        )
+                    })
+                    .child(Button::new("transfer").icon(if pasting { IconName::ClipboardCopy } else { IconName::ArrowRight }).map(|b| if in_order { b.outline() } else { b.primary() }).label(action).disabled(busy || usable == 0).on_click(cx.listener(|this, _, window, cx| this.transfer(window, cx)))),
+            )
+            .when(in_order, |s| {
+                s.child(self.quiet(
+                    format!("Copying in order makes the playlist in Spotify with its title and description, then copies the songs for you to paste in. This needs the Spotify desktop app. Transferring doesn't, but leaves {} for you to add and move into place.", songs(count - automatic)),
+                    cx,
+                ))
+            })
+            .children(self.missing_list(cx))
+            .when(split, |s| {
+                let rest = count - automatic;
+                let title = format!("{} a transfer can't add", songs(rest));
+                let note = "These are on Spotify, but ListenBrainz can't add them. Copying in order includes them.";
+                s.child(self.ready_list(title, Some(note), |found| !found.automatic, cx))
+            })
+            .when(split && automatic > 0, |s| {
+                s.child(self.ready_list(format!("{} a transfer adds automatically", songs(automatic)), None, |found| found.automatic, cx))
+            })
+            .when(!split && count > 0, |s| s.child(self.ready_list(format!("{} ready", songs(count)), None, |_| true, cx)))
+    }
+
+    /// The matched songs that `include` accepts.
+    fn ready_list(&self, title: String, note: Option<&'static str>, include: fn(&Found) -> bool, cx: &mut Context<Self>) -> Div {
+        let busy = self.busy.is_some();
+        let mut card = self.card(cx).child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+        if let Some(note) = note {
+            card = card.child(self.quiet(note, cx));
+        }
+        for (i, (track, found)) in self.plan.ready.iter().enumerate().filter(|(_, (_, found))| include(found)) {
+            card = card.child(row().child(self.song(track, cx)).when(found.by_user, |r| {
                 r.child(self.quiet("Linked by you", cx)).child(Button::new(("unlink", i)).ghost().small().label("Remove link").disabled(busy).on_click(
                     cx.listener(move |this, _, window, cx| {
                         this.plan.unlink(i);
@@ -789,32 +1064,7 @@ impl App {
                 ))
             }));
         }
-        let skipped = self.plan.already_there.len();
-        column()
-            .gap_4()
-            .child(self.heading("Check before transferring", format!("Going to {place} in {}.", to.name()), cx))
-            .children(self.unread_note())
-            .when(self.unchecked, |s| {
-                s.child(Alert::warning("unchecked", "The app couldn't read the playlist you're adding to, so some of these songs may already be in it."))
-            })
-            .when(skipped > 0, |s| s.child(self.quiet(format!("{} already in the playlist will be skipped.", songs(skipped)), cx)))
-            .child(
-                row()
-                    .child(Button::new("back").outline().label("Back").disabled(busy).on_click(cx.listener(|this, _, _, cx| this.go(Screen::Destination, cx))))
-                    .child(Button::new("transfer").primary().label(action).disabled(busy || usable == 0).on_click(cx.listener(|this, _, window, cx| this.transfer(window, cx)))),
-            )
-            .when(!pasting && automatic < count, |s| {
-                let rest = count - automatic;
-                s.child(self.quiet(
-                    match to {
-                        Service::Spotify => format!("ListenBrainz found {} it can't add by itself. The next screen shows how to paste them in.", songs(rest)),
-                        Service::AppleMusic => format!("ListenBrainz found {} it can't add by itself. The next screen has a link to each one.", songs(rest)),
-                    },
-                    cx,
-                ))
-            })
-            .children(self.missing_list(cx))
-            .when(count > 0, |s| s.child(ready))
+        card
     }
 
     fn done_screen(&self, cx: &mut Context<Self>) -> Div {
@@ -824,43 +1074,66 @@ impl App {
         for (i, text) in result.steps.iter().enumerate() {
             steps = steps.child(div().flex().gap_3().child(self.number(i + 1, cx)).child(div().flex_1().min_w_0().child(text.clone())));
         }
-        let to = self.from.other();
         let manual = self.plan.manual();
-        // Pasting into an existing playlist already covers every song.
-        let left = if to == Service::Spotify && self.target.is_some() { 0 } else { manual.len() };
+        // Copying the whole list already covers every song.
+        let copied = result.copied.is_some();
+        let left = if copied { 0 } else { manual.len() };
         let mut buttons = row();
-        if to == Service::Spotify && left > 0 {
-            buttons = buttons.child(Button::new("copy-rest").primary().label(format!("Copy {}", songs(left))).on_click(move |_, _, cx| {
+        if let Some(links) = result.copied.clone() {
+            buttons = buttons.child(Button::new("copy-again").primary().icon(IconName::ClipboardCopy).label("Copy again").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(links.clone()));
+            }));
+        }
+        if left > 0 {
+            buttons = buttons.child(Button::new("copy-rest").primary().icon(IconName::ClipboardCopy).label(format!("Copy {}", songs(left))).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(plan::spotify_links(&manual)));
             }));
         }
         if let Some((label, url)) = result.link.clone() {
-            let button = Button::new("open-result").label(label);
-            let button = if left > 0 && to == Service::Spotify { button.outline() } else { button.primary() };
+            let button = Button::new("open-result").icon(IconName::ExternalLink).label(label);
+            let button = if copied || left > 0 { button.outline() } else { button.primary() };
             buttons = buttons.child(button.on_click(move |_, _, cx| cx.open_url(&url)));
         }
         column()
             .gap_4()
-            .child(self.heading(result.title.clone(), detail, cx))
+            .child(self.hero(result.title.clone(), detail, cx))
             .children(result.warning.clone().map(|text| Alert::warning("result", text)))
             .child(steps)
-            .child(buttons.child(Button::new("again").outline().label("Transfer another playlist").on_click(cx.listener(
+            .child(buttons.child(Button::new("again").outline().icon(IconName::ListMusic).label("Transfer another playlist").on_click(cx.listener(
                 |this, _, window, cx| {
                     this.go(Screen::Source, cx);
                     this.load_playlists(window, cx);
                 },
             ))))
+            .children(self.picture_card(cx))
             .children(self.unread_note())
             .children(self.manual_list(cx))
             .children(self.missing_list(cx))
     }
 }
 
+impl App {
+    /// Shows which of the four steps this is.
+    fn progress(&self, cx: &Context<Self>) -> Div {
+        let mut steps = row().flex_none().gap_2().mr_4();
+        for (screen, name) in [(Screen::Source, "Choose"), (Screen::Destination, "Where"), (Screen::Review, "Check"), (Screen::Done, "Finish")] {
+            let theme = cx.theme();
+            let (line, text) = match screen as usize {
+                n if n == self.screen as usize => (theme.primary, theme.foreground),
+                n if n < self.screen as usize => (theme.primary.opacity(0.45), theme.muted_foreground),
+                _ => (theme.border, theme.muted_foreground),
+            };
+            steps = steps.child(column().w(px(58.)).gap_1().child(div().h(px(3.)).rounded_full().bg(line)).child(div().text_xs().text_color(text).child(name)));
+        }
+        steps
+    }
+}
+
 impl Render for App {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen = match self.screen {
             Screen::Setup => self.setup(cx),
-            Screen::Source => self.source_screen(cx),
+            Screen::Source => self.source_screen(window, cx),
             Screen::Destination => self.destination_screen(cx),
             Screen::Review => self.review_screen(cx),
             Screen::Done => self.done_screen(cx),
@@ -868,15 +1141,23 @@ impl Render for App {
         let header = row()
             .flex_none()
             .justify_between()
-            .px_6()
+            .px(px(EDGE))
             .py_3()
+            .bg(cx.theme().group_box)
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(if self.demo { "Playlist Transfer (sample playlists)" } else { "Playlist Transfer" }))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .child(img(self.logo.clone()).flex_none().size(px(26.)))
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(if self.demo { "Playlist Transfer (sample playlists)" } else { "Playlist Transfer" })),
+            )
+            .when(self.screen != Screen::Setup, |header| header.child(self.progress(cx)))
             .when(self.screen != Screen::Setup, |header| {
                 // Leaving mid-transfer would hide whether it worked.
                 let locked = self.busy.is_some() && self.screen == Screen::Review;
-                header.child(Button::new("setup").ghost().small().label("Setup guide").disabled(locked).on_click(cx.listener(|this, _, _, cx| this.go(Screen::Setup, cx))))
+                header.child(Button::new("setup").ghost().small().icon(IconName::BookOpen).label("Setup guide").disabled(locked).on_click(cx.listener(|this, _, _, cx| this.go(Screen::Setup, cx))))
             })
             .when(self.screen == Screen::Setup && self.account.as_ref().is_some_and(|a| a.services.len() == 2), |header| {
                 header.child(Button::new("playlists").ghost().small().label("Go to playlists").disabled(self.busy.is_some()).on_click(cx.listener(
@@ -887,11 +1168,11 @@ impl Render for App {
                 )))
             });
         let status = self.busy.clone().map(|text| {
-            row().px_6().py_3().bg(cx.theme().muted).child(Spinner::new()).child(text)
+            row().px(px(EDGE)).py_3().bg(cx.theme().muted).child(Spinner::new()).child(text)
         });
         let error = self.error.clone().map(|text| {
             row()
-                .px_6()
+                .px(px(EDGE))
                 .pt_4()
                 .child(div().flex_1().min_w_0().child(Alert::error("error", text)))
                 .when(self.service_error && self.screen != Screen::Setup, |r| r.child(link_button("fix", "Check connections", CONNECTIONS)))
@@ -906,7 +1187,7 @@ impl Render for App {
             .child(
                 div().flex_1().min_h_0().child(
                     // A separate ID per screen starts each one at the top.
-                    div().id(("screen", self.screen as usize)).size_full().p_6().overflow_y_scrollbar().child(screen),
+                    div().id(("screen", self.screen as usize)).size_full().p(px(EDGE)).overflow_y_scrollbar().child(screen.w_full().max_w(px(MAX_WIDTH)).mx_auto()),
                 ),
             )
     }

@@ -23,13 +23,6 @@ impl Service {
             Service::AppleMusic => "apple_music",
         }
     }
-
-    pub fn other(self) -> Service {
-        match self {
-            Service::Spotify => Service::AppleMusic,
-            Service::AppleMusic => Service::Spotify,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,16 +31,25 @@ pub struct Account {
     pub services: Vec<Service>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// What a playlist says about itself, besides its name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct About {
+    pub description: String,
+    /// Web address of the picture.
+    pub picture: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playlist {
     /// Empty when only a public link is known.
     pub id: String,
     /// The public web page, if the playlist is published.
     pub link: Option<String>,
     pub name: String,
-    /// Apple Music does not report this in its playlist list.
+    /// Apple Music leaves this out of its playlist list. `Backend::details` finds it.
     pub song_count: Option<usize>,
     pub editable: bool,
+    pub about: About,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -58,16 +60,21 @@ pub struct Track {
     pub artist: String,
     /// Empty when the source doesn't say.
     pub album: String,
+    /// Web address of a small picture, if the source gives one.
+    pub picture: Option<String>,
+    /// Place in the source playlist, from 1. Set by `plan::build`.
+    pub position: usize,
 }
 
 /// The songs read from a playlist, and how many it really has, if known.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Songs {
     pub tracks: Vec<Track>,
     pub total: Option<usize>,
+    pub about: About,
 }
 
-/// A song found on the destination.
+/// A song found on Spotify.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub id: String,

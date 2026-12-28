@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::model::{Account, Found, Playlist, Service, Songs, Track};
-use crate::names;
+use crate::model::{About, Account, Found, Playlist, Service, Songs, Track};
 use crate::plan::{encode, public_link};
+use crate::{names, picture};
 
 const RECORDING: &str = "https://musicbrainz.org/recording/";
 
@@ -25,39 +25,41 @@ pub enum ExportError {
 pub trait Backend: Send + Sync {
     fn account(&self) -> Result<Account>;
     fn playlists(&self, service: Service) -> Result<Vec<Playlist>>;
+    /// The song count, description and picture of a published Apple Music playlist.
+    fn details(&self, playlist: &Playlist) -> Result<(Option<usize>, About)>;
     fn tracks(&self, service: Service, playlist: &Playlist) -> Result<Songs>;
-    /// Finds each song on `service`, in the same order.
-    fn match_ids(&self, service: Service, tracks: &[Track]) -> Result<Vec<Option<Found>>>;
-    /// Creates a private playlist and returns a link to it.
-    fn create(&self, service: Service, name: &str, tracks: &[Track]) -> Result<String, ExportError>;
+    /// Finds each song on Spotify, in the same order.
+    fn match_ids(&self, tracks: &[Track]) -> Result<Vec<Option<Found>>>;
+    /// Downloads a playlist's picture.
+    fn picture(&self, url: &str) -> Result<Vec<u8>>;
+    /// Creates a private Spotify playlist and returns a link to it.
+    fn create(&self, name: &str, description: &str, tracks: &[Track]) -> Result<String, ExportError>;
 }
 
 /// Creates a playlist. If the result is unclear, looks for the new playlist
 /// rather than trying again, because a second try could make a duplicate.
 pub fn create_checked(
     backend: &dyn Backend,
-    service: Service,
     name: &str,
+    description: &str,
     tracks: &[Track],
 ) -> Result<String, ExportError> {
     let before = backend
-        .playlists(service)
+        .playlists(Service::Spotify)
         .map_err(|e| ExportError::Rejected(format!("{e:#}")))?;
-    match backend.create(service, name, tracks) {
+    match backend.create(name, description, tracks) {
         Err(ExportError::Uncertain(reason)) => {
-            let made = backend.playlists(service).ok().and_then(|after| {
+            let made = backend.playlists(Service::Spotify).ok().and_then(|after| {
                 after
                     .into_iter()
                     .find(|p| p.name == name && !before.iter().any(|b| b.id == p.id))
             });
             Err(ExportError::Uncertain(match made {
                 Some(_) => format!(
-                    "\"{name}\" was created in {}, but some songs may not have been added. ({reason})",
-                    service.name()
+                    "\"{name}\" was created in Spotify, but some songs may not have been added. ({reason})"
                 ),
                 None => format!(
-                    "ListenBrainz did not confirm the transfer. Look for \"{name}\" in {} before trying again, so you don't end up with two. ({reason})",
-                    service.name()
+                    "ListenBrainz did not confirm the transfer. Look for \"{name}\" in Spotify before trying again, so you don't end up with two. ({reason})"
                 ),
             }))
         }
@@ -70,6 +72,7 @@ pub struct ListenBrainz {
     token: String,
     api: String,
     labs: String,
+    spotify: String,
     /// ListenBrainz asks apps to make at most one call per second.
     last_call: Mutex<Option<Instant>>,
     gap: Duration,
@@ -95,11 +98,12 @@ impl ListenBrainz {
             token,
             "https://api.listenbrainz.org/1",
             "https://labs.api.listenbrainz.org",
+            "https://open.spotify.com",
             Duration::from_secs(1),
         )
     }
 
-    fn at(token: &str, api: &str, labs: &str, gap: Duration) -> Self {
+    fn at(token: &str, api: &str, labs: &str, spotify: &str, gap: Duration) -> Self {
         let agent = ureq::Agent::config_builder()
             // Large playlists are read in a single slow request.
             .timeout_global(Some(Duration::from_secs(300)))
@@ -112,6 +116,7 @@ impl ListenBrainz {
             token: token.trim().to_string(),
             api: api.into(),
             labs: labs.into(),
+            spotify: spotify.into(),
             last_call: Mutex::new(None),
             gap,
         }
@@ -236,9 +241,22 @@ impl ListenBrainz {
             |i, row| {
                 let mbid = row["recording_mbid"].as_str();
                 tracks[i].mbid = mbid.unwrap_or("").to_string();
+                if tracks[i].album.is_empty() {
+                    tracks[i].album = row["release_name"].as_str().unwrap_or("").to_string();
+                }
                 mbid.is_some()
             },
         )
+    }
+
+    /// Reads the first songs from the page Spotify makes for embedding a playlist.
+    fn spotify_page(&self, id: &str) -> Result<Vec<Track>> {
+        let mut response = self.agent.get(format!("{}/embed/playlist/{}", self.spotify, encode(id))).call()?;
+        if response.status().as_u16() != 200 {
+            bail!("Spotify returned error {}", response.status());
+        }
+        let page = response.body_mut().with_config().limit(50 * 1024 * 1024).read_to_string()?;
+        parse_spotify_page(&page).context("the page listed no songs")
     }
 
     /// Reads the full song list from a published Apple Music playlist's page.
@@ -287,6 +305,11 @@ impl Backend for ListenBrainz {
         Ok(items.iter().filter_map(|item| parse_playlist(service, item)).collect())
     }
 
+    fn details(&self, playlist: &Playlist) -> Result<(Option<usize>, About)> {
+        let songs = self.public_songs(playlist.link.as_ref().context("This playlist isn't published")?)?;
+        Ok((songs.total, songs.about))
+    }
+
     fn tracks(&self, service: Service, playlist: &Playlist) -> Result<Songs> {
         // ListenBrainz silently drops songs it can't identify, so the public
         // page is the better source when there is one.
@@ -294,10 +317,27 @@ impl Backend for ListenBrainz {
             match self.public_songs(link) {
                 Ok(mut songs) => {
                     self.identify(&mut songs.tracks)?;
+                    if songs.about.description.is_empty() {
+                        songs.about.description = playlist.about.description.clone();
+                    }
+                    songs.about.picture = songs.about.picture.take().or(playlist.about.picture.clone());
                     return Ok(songs);
                 }
                 Err(e) if playlist.id.is_empty() => return Err(e),
                 Err(e) => eprintln!("could not read the public playlist page: {e:#}"),
+            }
+        }
+        let mut front = vec![];
+        if service == Service::Spotify {
+            // Only used to find songs that are already in the playlist.
+            match self.spotify_page(&playlist.id) {
+                Ok(tracks) => front = tracks,
+                Err(e) => eprintln!("could not read the public playlist page: {e:#}"),
+            }
+            self.identify(&mut front)?;
+            let complete = playlist.song_count.map_or(front.len() < SPOTIFY_PAGE, |total| front.len() >= total);
+            if !front.is_empty() && complete {
+                return Ok(Songs { total: Some(front.len()), tracks: front, about: playlist.about.clone() });
             }
         }
         let reply = self.get(&format!("/playlist/{}/{}/tracks", service.slug(), encode(&playlist.id)))?;
@@ -307,20 +347,17 @@ impl Backend for ListenBrainz {
         let tracks = reply["playlist"]["track"]
             .as_array()
             .ok_or_else(|| anyhow!("ListenBrainz sent no songs for this playlist"))?;
-        Ok(Songs { tracks: tracks.iter().filter_map(parse_track).collect(), total: playlist.song_count })
+        let tracks = join(front, tracks.iter().filter_map(parse_track).collect());
+        Ok(Songs { tracks, total: playlist.song_count, about: playlist.about.clone() })
     }
 
-    fn match_ids(&self, service: Service, tracks: &[Track]) -> Result<Vec<Option<Found>>> {
-        let (path, field) = match service {
-            Service::Spotify => ("spotify-id-from", "spotify_track_ids"),
-            Service::AppleMusic => ("apple-music-id-from", "apple_music_track_ids"),
-        };
+    fn match_ids(&self, tracks: &[Track]) -> Result<Vec<Option<Found>>> {
         let mut by_mbid: HashMap<String, String> = HashMap::new();
         let known: Vec<&Track> = tracks.iter().filter(|t| !t.mbid.is_empty()).collect();
         for chunk in known.chunks(100) {
             let ask = chunk.iter().map(|t| json!({ "recording_mbid": t.mbid })).collect();
-            for row in self.lookup(&format!("{path}-mbid"), ask)? {
-                if let (Some(mbid), Some(id)) = (row["recording_mbid"].as_str(), row[field][0].as_str()) {
+            for row in self.lookup("spotify-id-from-mbid", ask)? {
+                if let (Some(mbid), Some(id)) = (row["recording_mbid"].as_str(), row["spotify_track_ids"][0].as_str()) {
                     by_mbid.insert(mbid.to_string(), id.to_string());
                 }
             }
@@ -333,17 +370,17 @@ impl Backend for ListenBrainz {
         // found this way can't be exported, only linked to.
         let waiting = (0..tracks.len()).filter(|i| found[*i].is_none() && !tracks[*i].album.is_empty()).collect();
         self.try_spellings(
-            &format!("{path}-metadata"),
+            "spotify-id-from-metadata",
             waiting,
             |i| {
                 let t = &tracks[i];
-                names::for_streaming(&t.title, &t.artist, &t.album)
+                names::for_spotify(&t.title, &t.artist, &t.album)
                     .into_iter()
                     .map(|(title, artist, album)| json!({ "track_name": title, "artist_name": artist, "release_name": album }))
                     .collect()
             },
             |i, row| {
-                let id = row[field][0].as_str();
+                let id = row["spotify_track_ids"][0].as_str();
                 found[i] = id.map(|id| Found { id: id.to_string(), automatic: false, by_user: false });
                 id.is_some()
             },
@@ -351,18 +388,28 @@ impl Backend for ListenBrainz {
         Ok(found)
     }
 
-    fn create(&self, service: Service, name: &str, tracks: &[Track]) -> Result<String, ExportError> {
+    fn picture(&self, url: &str) -> Result<Vec<u8>> {
+        // The picture is on the music service's own site, so no token is sent.
+        let request = self.agent.get(url).config().timeout_global(Some(Duration::from_secs(30))).build();
+        let mut response = request.call().context("Could not download the picture")?;
+        if response.status().as_u16() != 200 {
+            bail!("The playlist's picture is no longer available");
+        }
+        response.body_mut().with_config().limit(20 * 1024 * 1024).read_to_vec().context("The picture was cut off")
+    }
+
+    fn create(&self, name: &str, description: &str, tracks: &[Track]) -> Result<String, ExportError> {
         let songs: Vec<Value> = tracks
             .iter()
             .map(|t| json!({ "title": t.title, "identifier": [format!("{RECORDING}{}", t.mbid)] }))
             .collect();
-        let body = json!({ "title": name, "annotation": "", "track": songs });
-        let url = format!("{}/playlist/export-jspf/{}?is_public=false", self.api, service.slug());
+        let body = json!({ "title": name, "annotation": description, "track": songs });
+        let url = format!("{}/playlist/export-jspf/spotify?is_public=false", self.api);
         let reply = self
             .call(&url, Some(&body), true)
             .map_err(|e| ExportError::Uncertain(format!("{e:#}")))?;
         match reply.status {
-            200 => Ok(playlist_link(service, reply.body["external_url"].as_str().unwrap_or(""))),
+            200 => Ok(playlist_link(reply.body["external_url"].as_str().unwrap_or(""))),
             400..=499 => Err(ExportError::Rejected(reply.error())),
             _ => Err(ExportError::Uncertain(reply.error())),
         }
@@ -379,6 +426,7 @@ fn parse_playlist(service: Service, item: &Value) -> Option<Playlist> {
             // Spotify renamed this field from "tracks" to "items" in 2026.
             song_count: item["items"]["total"].as_u64().or(item["tracks"]["total"].as_u64()).map(|n| n as usize),
             editable: item["owner"]["id"].as_str() != Some("spotify"),
+            about: about(&item["description"], &item["images"][0]["url"]),
         },
         Service::AppleMusic => Playlist {
             id,
@@ -387,8 +435,45 @@ fn parse_playlist(service: Service, item: &Value) -> Option<Playlist> {
             name: item["attributes"]["name"].as_str()?.to_string(),
             song_count: None,
             editable: item["attributes"]["canEdit"].as_bool().unwrap_or(true),
+            about: about(&item["attributes"]["description"]["standard"], &item["attributes"]["artwork"]["url"]),
         },
     })
+}
+
+fn about(description: &Value, picture: &Value) -> About {
+    About {
+        description: plain_text(description.as_str().unwrap_or("")),
+        picture: picture_link(picture, 1000),
+    }
+}
+
+fn picture_link(url: &Value, size: usize) -> Option<String> {
+    url.as_str().filter(|url| url.starts_with("https://")).map(|url| picture::address(url, size))
+}
+
+/// Descriptions can contain HTML, such as `<b>` and `&amp;`.
+fn plain_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        text.push_str(&rest[..start]);
+        rest = &rest[start..];
+        // A "<" that doesn't start a tag, as in "<3", is part of the text.
+        let tag = rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/');
+        match rest.find('>') {
+            Some(end) if tag => rest = &rest[end + 1..],
+            _ => {
+                text.push('<');
+                rest = &rest[1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    // "&amp;" comes last, so "&amp;lt;" becomes "&lt;" and not "<".
+    for (code, character) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#x27;", "'"), ("&#39;", "'"), ("&#x2F;", "/"), ("&amp;", "&")] {
+        text = text.replace(code, character);
+    }
+    text.trim().to_string()
 }
 
 fn parse_track(item: &Value) -> Option<Track> {
@@ -398,14 +483,52 @@ fn parse_track(item: &Value) -> Option<Track> {
         title: item["title"].as_str().unwrap_or("Unknown song").to_string(),
         artist: item["creator"].as_str().unwrap_or("Unknown artist").to_string(),
         album: item["album"].as_str().unwrap_or("").to_string(),
+        picture: None,
+        position: 0,
     })
+}
+
+/// The most songs Spotify puts on the page for embedding.
+const SPOTIFY_PAGE: usize = 100;
+
+fn parse_spotify_page(page: &str) -> Option<Vec<Track>> {
+    let data = page.split("id=\"__NEXT_DATA__\"").nth(1)?;
+    let data = data.split_once('>')?.1.split("</script>").next()?;
+    let data: Value = serde_json::from_str(data).ok()?;
+    let tracks: Vec<Track> = data
+        .pointer("/props/pageProps/state/data/entity/trackList")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| {
+            Some(Track {
+                title: item["title"].as_str()?.to_string(),
+                artist: item["subtitle"].as_str()?.replace('\u{a0}', " "),
+                ..Track::default()
+            })
+        })
+        .collect();
+    (!tracks.is_empty()).then_some(tracks)
+}
+
+/// Joins the complete start of a playlist with a list of the whole playlist
+/// that has gaps. Skips the part of `whole` that `front` already covers.
+fn join(mut front: Vec<Track>, whole: Vec<Track>) -> Vec<Track> {
+    let mut covered = 0;
+    for track in front.iter().filter(|t| !t.mbid.is_empty()) {
+        // A song further ahead is probably a repeat, not the same entry.
+        if let Some(ahead) = whole[covered..].iter().take(10).position(|t| t.mbid == track.mbid) {
+            covered += ahead + 1;
+        }
+    }
+    front.extend(whole.into_iter().skip(covered));
+    front
 }
 
 fn parse_public_page(page: &str) -> Option<Songs> {
     let data = page.split("id=\"serialized-server-data\"").nth(1)?;
     let data = data.split_once('>')?.1.split("</script>").next()?;
     let data: Value = serde_json::from_str(data).ok()?;
-    let mut songs = Songs { tracks: vec![], total: None };
+    let mut songs = Songs::default();
     collect_songs(&data, &mut songs);
     (!songs.tracks.is_empty()).then_some(songs)
 }
@@ -418,6 +541,9 @@ fn collect_songs(value: &Value, songs: &mut Songs) {
             if songs.total.is_none() {
                 songs.total = value["trackCount"].as_u64().map(|n| n as usize);
             }
+            if songs.about == About::default() && value["id"].as_str().is_some_and(|id| id.starts_with("playlist-detail-header")) {
+                songs.about = about(&value["modalPresentationDescriptor"]["paragraphText"], &value["artwork"]["dictionary"]["url"]);
+            }
             if value["id"].as_str().is_some_and(|id| id.starts_with("track-lockup"))
                 && let (Some(title), Some(artist)) = (value["title"].as_str(), value["artistName"].as_str())
             {
@@ -426,6 +552,8 @@ fn collect_songs(value: &Value, songs: &mut Songs) {
                     title: title.to_string(),
                     artist: artist.to_string(),
                     album: value["tertiaryLinks"][0]["title"].as_str().unwrap_or("").to_string(),
+                    picture: picture_link(&value["artwork"]["dictionary"]["url"], 96),
+                    position: 0,
                 });
                 return;
             }
@@ -435,16 +563,8 @@ fn collect_songs(value: &Value, songs: &mut Songs) {
     }
 }
 
-/// Apple Music returns an API path instead of a link people can open.
-fn playlist_link(service: Service, url: &str) -> String {
-    match service {
-        Service::AppleMusic => match url.trim_end_matches('/').rsplit('/').next() {
-            Some(id) if id.starts_with("p.") => format!("https://music.apple.com/library/playlist/{id}"),
-            _ => "https://music.apple.com/library/recently-added".into(),
-        },
-        Service::Spotify if url.starts_with("https://") => url.to_string(),
-        Service::Spotify => "https://open.spotify.com/collection/playlists".into(),
-    }
+fn playlist_link(url: &str) -> String {
+    if url.starts_with("https://") { url.to_string() } else { "https://open.spotify.com/collection/playlists".into() }
 }
 
 #[cfg(test)]
@@ -518,15 +638,15 @@ mod tests {
                 .unwrap();
             }
         });
-        (ListenBrainz::at(" secret ", &base, &base, Duration::ZERO), log)
+        (ListenBrainz::at(" secret ", &base, &base, &base, Duration::ZERO), log)
     }
 
     fn track(mbid: &str) -> Track {
-        Track { mbid: mbid.into(), title: "T".into(), artist: "A".into(), album: String::new() }
+        Track { mbid: mbid.into(), title: "T".into(), artist: "A".into(), ..Track::default() }
     }
 
     fn playlist(id: &str, link: Option<String>) -> Playlist {
-        Playlist { id: id.into(), link, name: "P".into(), song_count: Some(5), editable: true }
+        Playlist { id: id.into(), link, name: "P".into(), song_count: Some(5), editable: true, ..Playlist::default() }
     }
 
     #[test]
@@ -590,8 +710,9 @@ mod tests {
         assert_eq!((tracks[0].mbid.as_str(), tracks[0].title.as_str(), tracks[0].artist.as_str()), ("m1", "One", "X"));
         assert_eq!(tracks[1].title, "Unknown song");
         let log = log.lock().unwrap();
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[1].0, format!("POST /playlist/{copy}/delete +auth"));
+        assert_eq!(log[0].0, "GET /embed/playlist/abc", "the public page must not get the token");
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[2].0, format!("POST /playlist/{copy}/delete +auth"));
     }
 
     #[test]
@@ -605,7 +726,7 @@ mod tests {
                 { "recording_mbid": "b", "spotify_track_ids": [] }
             ]),
         )]);
-        let ids = lb.match_ids(Service::Spotify, &[track("a"), track("b"), track("c")]).unwrap();
+        let ids = lb.match_ids(&[track("a"), track("b"), track("c")]).unwrap();
         let ids: Vec<Option<&str>> = ids.iter().map(|f| f.as_ref().map(|f| f.id.as_str())).collect();
         assert_eq!(ids, [Some("s1"), None, Some("s3")]);
         assert!(!log.lock().unwrap()[0].0.contains("+auth"));
@@ -614,12 +735,12 @@ mod tests {
     #[test]
     fn creates_a_private_playlist() {
         let (lb, log) = serve(vec![(
-            "POST /playlist/export-jspf/apple_music",
+            "POST /playlist/export-jspf/spotify",
             200,
-            json!({ "external_url": "/v1/me/library/playlists/p.abc" }),
+            json!({ "external_url": "https://open.spotify.com/playlist/abc" }),
         )]);
-        let url = lb.create(Service::AppleMusic, "Mix", &[track("m1")]).unwrap();
-        assert_eq!(url, "https://music.apple.com/library/playlist/p.abc");
+        let url = lb.create("Mix", "My songs", &[track("m1")]).unwrap();
+        assert_eq!(url, "https://open.spotify.com/playlist/abc");
         let log = log.lock().unwrap();
         assert!(log[0].0.contains("is_public=false"));
         let body: Value = serde_json::from_str(&log[0].1).unwrap();
@@ -634,7 +755,7 @@ mod tests {
             ("POST /playlist/export-jspf/spotify", 500, json!({ "error": "oops" })),
             ("GET /playlist/import/spotify", 200, json!([{ "id": "old", "name": "Mix" }, { "id": "new", "name": "Mix" }])),
         ]);
-        let result = create_checked(&lb, Service::Spotify, "Mix", &[track("m1")]);
+        let result = create_checked(&lb, "Mix", "", &[track("m1")]);
         assert!(matches!(result, Err(ExportError::Uncertain(m)) if m.contains("was created")));
         let posts = log.lock().unwrap().iter().filter(|(r, _)| r.starts_with("POST")).count();
         assert_eq!(posts, 1);
@@ -646,7 +767,7 @@ mod tests {
             ("GET /playlist/import/spotify", 200, json!([])),
             ("POST /playlist/export-jspf/spotify", 400, json!({ "error": "not linked" })),
         ]);
-        let result = create_checked(&lb, Service::Spotify, "Mix", &[track("m1")]);
+        let result = create_checked(&lb, "Mix", "", &[track("m1")]);
         assert!(matches!(result, Err(ExportError::Rejected(m)) if m == "not linked"));
     }
 
@@ -662,12 +783,14 @@ mod tests {
 
     #[test]
     fn a_public_page_gives_every_song() {
-        let song = |t: &str, a: &str| json!({ "id": "track-lockup - 1", "title": t, "artistName": a, "tertiaryLinks": [{ "title": "Album" }] });
-        let page = json!({ "data": [{ "items": [{ "trackCount": 3 }] }, { "items": [song("One", "X"), song("Two (feat. Z)", "Y"), song("Odd", "Y")] }, { "trackCount": 99 }] });
+        let song = |t: &str, a: &str| json!({ "id": "track-lockup - 1", "title": t, "artistName": a, "artwork": { "dictionary": { "url": "https://x.example/{w}x{h}{c}.{f}" } }, "tertiaryLinks": [{ "title": "Album" }] });
+        let page = json!({ "data": [{ "items": [{ "id": "playlist-detail-header - pl.1", "trackCount": 3, "modalPresentationDescriptor": { "paragraphText": "<b>Loud</b> &amp; fun <3" }, "artwork": { "dictionary": { "url": "https://x.example/{w}x{h}bb.{f}" } } }] }, { "items": [song("One", "X"), song("Two (feat. Z)", "Y"), song("Odd", "Y")] }, { "trackCount": 99 }] });
         let html = format!("<script type=\"application/json\" id=\"serialized-server-data\">{page}</script>");
         let songs = parse_public_page(&html).unwrap();
         assert_eq!((songs.tracks.len(), songs.total), (3, Some(3)));
         assert_eq!(songs.tracks[1].album, "Album");
+        assert_eq!(songs.tracks[1].picture.as_deref(), Some("https://x.example/96x96bb.jpg"));
+        assert_eq!(songs.about, About { description: "Loud & fun <3".into(), picture: Some("https://x.example/1000x1000bb.jpg".into()) });
         assert_eq!(parse_public_page("<html></html>"), None);
 
         let (lb, _) = serve(vec![(
@@ -679,6 +802,25 @@ mod tests {
         let mut tracks = songs.tracks;
         lb.identify(&mut tracks).unwrap();
         assert_eq!(tracks.iter().map(|t| t.mbid.as_str()).collect::<Vec<_>>(), ["m1", "m2", ""]);
+    }
+
+    #[test]
+    fn reads_the_start_of_a_spotify_playlist() {
+        let page = json!({ "props": { "pageProps": { "state": { "data": { "entity": { "trackList": [
+            { "uri": "spotify:track:s1", "title": "Starboy", "subtitle": "The Weeknd,\u{a0}Daft Punk" }
+        ] } } } } } });
+        let tracks = parse_spotify_page(&format!("<script id=\"__NEXT_DATA__\" type=\"application/json\">{page}</script>")).unwrap();
+        assert_eq!((tracks[0].title.as_str(), tracks[0].artist.as_str()), ("Starboy", "The Weeknd, Daft Punk"));
+        assert_eq!(parse_spotify_page("<html></html>"), None);
+    }
+
+    #[test]
+    fn joins_a_complete_start_with_a_list_that_has_gaps() {
+        let list = |ids: &[&str]| ids.iter().map(|id| track(id)).collect::<Vec<_>>();
+        let ids = |tracks: Vec<Track>| tracks.into_iter().map(|t| t.mbid).collect::<Vec<_>>();
+        // "b" and "" are songs ListenBrainz dropped. "a" is in the playlist twice.
+        assert_eq!(ids(join(list(&["a", "b", "", "c"]), list(&["a", "c", "d", "a"]))), ["a", "b", "", "c", "d", "a"]);
+        assert_eq!(ids(join(vec![], list(&["a", "b"]))), ["a", "b"]);
     }
 
     #[test]
@@ -700,7 +842,7 @@ mod tests {
             json!([{ "spotify_track_ids": [] }, { "spotify_track_ids": ["s1"] }]),
         )]);
         let song = Track { title: "One".into(), artist: "X & Y".into(), album: "Album".into(), ..Track::default() };
-        let found = lb.match_ids(Service::Spotify, &[song]).unwrap();
+        let found = lb.match_ids(&[song]).unwrap();
         assert_eq!(found, [Some(Found { id: "s1".into(), automatic: false, by_user: false })]);
     }
 
@@ -710,9 +852,7 @@ mod tests {
     fn live_matching_works() {
         let lb = ListenBrainz::new("");
         let song = [track("b1a9c0e9-d987-4042-ae91-78d6a3267d69")];
-        for service in Service::ALL {
-            assert!(lb.match_ids(service, &song).unwrap()[0].is_some());
-        }
+        assert!(lb.match_ids(&song).unwrap()[0].is_some());
     }
 
     /// Reads a real 300-song playlist full of guests, remixes and re-recordings.
@@ -723,9 +863,11 @@ mod tests {
         let link = public_link("https://music.apple.com/us/playlist/x/pl.41fe486ba11648a2918b6e5c6281c9f0");
         let songs = lb.tracks(Service::AppleMusic, &playlist("", link)).unwrap();
         assert_eq!(Some(songs.tracks.len()), songs.total);
+        assert!(!songs.about.description.is_empty());
+        assert!(lb.picture(songs.about.picture.as_deref().unwrap()).unwrap().starts_with(&[0xff, 0xd8]));
         let known = songs.tracks.iter().filter(|t| !t.mbid.is_empty()).count();
         let total = songs.tracks.len();
-        let found = lb.match_ids(Service::Spotify, &songs.tracks).unwrap();
+        let found = lb.match_ids(&songs.tracks).unwrap();
         let plan = crate::plan::build(songs.tracks, found, songs.total, &[]);
         println!("{total} songs, {known} identified, {} automatic, {} by link", plan.automatic().len(), plan.manual().len());
         println!("missing:\n{}", plan.missing_text());

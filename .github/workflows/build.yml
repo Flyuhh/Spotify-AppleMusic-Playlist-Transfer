@@ -3,7 +3,6 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -50,3 +49,26 @@ jobs:
           name: macos-dmg
           path: dist/PlaylistTransfer.dmg
           if-no-files-found: error
+
+  # Publishes both files as a new release after each push to main.
+  release:
+    if: github.event_name == 'push'
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: mv playlist-transfer.exe PlaylistTransfer.exe
+      - run: >
+          gh release create "build-$GITHUB_RUN_NUMBER"
+          PlaylistTransfer.exe PlaylistTransfer.dmg
+          --target "$GITHUB_SHA"
+          --title "Build $GITHUB_RUN_NUMBER"
+          --notes "Windows: PlaylistTransfer.exe. Mac: PlaylistTransfer.dmg."
+          --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
