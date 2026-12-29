@@ -45,3 +45,4 @@ With Rust installed, run `cargo build --release`. Windows also needs the Visual 
 ```
 
 GitHub Actions builds the `.exe` and `.dmg` on every push to `main`. Download them from the [latest release](https://github.com/Flyuhh/Spotify-AppleMusic-Playlist-Transfer/releases/latest).
+

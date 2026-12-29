@@ -50,7 +50,8 @@ jobs:
           path: dist/PlaylistTransfer.dmg
           if-no-files-found: error
 
-  # Publishes both files as a new release after each push to main.
+  # Publishes both files as a release named after the version in Cargo.toml.
+  # Pushing again without changing the version replaces that release's files.
   release:
     if: github.event_name == 'push'
     needs: [windows, macos]
@@ -58,17 +59,27 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          path: files
           merge-multiple: true
-      - run: mv playlist-transfer.exe PlaylistTransfer.exe
-      - run: >
-          gh release create "build-$GITHUB_RUN_NUMBER"
-          PlaylistTransfer.exe PlaylistTransfer.dmg
-          --target "$GITHUB_SHA"
-          --title "Build $GITHUB_RUN_NUMBER"
-          --notes "Windows: PlaylistTransfer.exe. Mac: PlaylistTransfer.dmg."
-          --latest
+      - name: Publish the release
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          tag="v$version"
+          windows="PlaylistTransfer-Windows-$tag.exe"
+          mac="PlaylistTransfer-Mac-$tag.dmg"
+          mv files/playlist-transfer.exe "$windows"
+          mv files/PlaylistTransfer.dmg "$mac"
+          notes="Windows: $windows. Mac: $mac. Built from commit $GITHUB_SHA."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$windows" "$mac" --clobber
+            gh release edit "$tag" --notes "$notes"
+          else
+            gh release create "$tag" "$windows" "$mac" --target "$GITHUB_SHA" --title "Playlist Transfer $tag" --notes "$notes" --latest
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
