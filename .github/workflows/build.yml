@@ -32,7 +32,9 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: macos-latest
+    # Intel, because GitHub often has no free Apple Silicon Macs. The app still
+    # runs on both kinds.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -40,7 +42,7 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: macos-${{ hashFiles('Cargo.lock') }}
+          key: macos-intel-${{ hashFiles('Cargo.lock') }}
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: cargo test --release --locked
       - run: bash packaging/macos.sh
